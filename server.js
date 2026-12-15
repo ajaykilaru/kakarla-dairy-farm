@@ -218,6 +218,41 @@ async function sendSms(phone, message) {
   if (!response.ok) throw Object.assign(new Error("The SMS gateway could not send your message. Try again later."), { status: 502 });
 }
 
+function assistantDateScope(message) {
+  const input = String(message || "").toLowerCase();
+  if (/today|today's|ivala|ఈరోజు/.test(input)) return { label: "today", sql: "DATE(d.delivered_at)=CURRENT_DATE" };
+  if (/yesterday|ninna|నిన్న/.test(input)) return { label: "yesterday", sql: "DATE(d.delivered_at)=DATE_SUB(CURRENT_DATE, INTERVAL 1 DAY)" };
+  return { label: "this month", sql: "d.delivered_at>=DATE_FORMAT(CURRENT_DATE,'%Y-%m-01') AND d.delivered_at<DATE_ADD(DATE_FORMAT(CURRENT_DATE,'%Y-%m-01'), INTERVAL 1 MONTH)" };
+}
+
+async function answerAssistantQuestion(user, message) {
+  const input = String(message || "").trim().toLowerCase();
+  if (!input || input.length > 300) throw Object.assign(new Error("Enter a question up to 300 characters."), { status: 400 });
+  const scope = assistantDateScope(input);
+  const milkType = /buffalo|గేదె/.test(input) ? "buffalo" : /cow|ఆవు/.test(input) ? "cow" : null;
+  const customerOnly = user.role === "customer";
+  if (/outstanding|balance|due|pending|బాకీ|బ్యాలెన్స్/.test(input)) {
+    const where = customerOnly ? "WHERE c.id=? AND c.active=TRUE" : "WHERE c.active=TRUE";
+    const params = customerOnly ? [user.customer_id] : [];
+    const [[row]] = await pool.execute(`SELECT COALESCE(SUM((SELECT SUM(d.amount) FROM deliveries d WHERE d.customer_id=c.id)),0)-COALESCE(SUM((SELECT SUM(p.amount) FROM payments p WHERE p.customer_id=c.id)),0) AS outstanding FROM customers c ${where}`, params);
+    const amount = Number(row.outstanding || 0);
+    return { intent: "outstanding_balance", reply: customerOnly ? `Your current outstanding balance is ₹${amount.toFixed(2)}.` : `The total outstanding balance across active customers is ₹${amount.toFixed(2)}.` };
+  }
+  if (/how many|count|ఎంత మంది/.test(input) && !customerOnly) {
+    const [[row]] = await pool.execute("SELECT COUNT(*) AS pending_customers FROM customers c WHERE c.active=TRUE AND (COALESCE((SELECT SUM(d.amount) FROM deliveries d WHERE d.customer_id=c.id),0)-COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.customer_id=c.id),0))>0");
+    return { intent: "pending_customers", reply: `${Number(row.pending_customers || 0)} active customers currently have an outstanding balance.` };
+  }
+  if (/delivery|milk|litre|liter|quantity|పాలు|డెలివరీ/.test(input)) {
+    const clauses = [scope.sql]; const params = [];
+    if (customerOnly) { clauses.push("d.customer_id=?"); params.push(user.customer_id); }
+    if (milkType) { clauses.push("d.milk_type=?"); params.push(milkType); }
+    const [[row]] = await pool.execute(`SELECT COALESCE(SUM(d.quantity_litres),0) AS litres, COALESCE(SUM(d.amount),0) AS amount, COUNT(*) AS records FROM deliveries d WHERE ${clauses.join(" AND ")}`, params);
+    const label = milkType ? `${milkType} milk` : "milk";
+    return { intent: "delivery_total", reply: `${customerOnly ? "Your" : "Farm"} ${label} delivery total for ${scope.label} is ${Number(row.litres || 0).toFixed(2)} L across ${Number(row.records || 0)} recorded deliveries (₹${Number(row.amount || 0).toFixed(2)}).` };
+  }
+  return { intent: "help", reply: customerOnly ? "You can ask about your outstanding balance, recent milk deliveries, or latest bill." : "You can ask about total outstanding balance, pending customers, or cow and buffalo delivery totals." };
+}
+
 app.post("/api/auth/login", asyncRoute(async (req, res) => {
   const identifier = String(req.body.phone || req.body.email || "").trim();
   const phone = identifier.replace(/\D/g, "");
@@ -1190,6 +1225,24 @@ app.put("/api/delivery-boys/:id/login", requireRoles("super_admin"), asyncRoute(
   res.json({ok:true,login_enabled:true});
 }));
 app.put("/api/customers/:id/assignment", requireRoles("super_admin"), asyncRoute(async(req,res)=>{const boyId=req.body.delivery_boy_id||null;if(boyId){const [users]=await pool.execute("SELECT id FROM users WHERE id=? AND role='delivery_boy' AND active=TRUE",[boyId]);if(!users.length)return res.status(400).json({error:"Select an active delivery boy."});}const [r]=await pool.execute("UPDATE customers SET assigned_to=? WHERE id=? AND active=TRUE",[boyId,req.params.id]);if(!r.affectedRows)return res.status(404).json({error:"Customer not found"});res.json({ok:true})}));
+
+// Read-only assistant. The server owns every allowed query; messages can never
+// execute SQL or bypass the signed-in user's role and record boundaries.
+app.post("/api/assistant/query", authenticate, requireRoles("super_admin", "customer"), asyncRoute(async (req, res) => {
+  res.json(await answerAssistantQuestion(req.user, req.body.message));
+}));
+
+// Forecasting runs separately in FastAPI. This protected proxy keeps the ML
+// service address private and restricts its analytics to the owner dashboard.
+app.get("/api/ml/summary", authenticate, requireRoles("super_admin"), asyncRoute(async (req, res) => {
+  const baseUrl = String(process.env.ML_SERVICE_URL || "http://127.0.0.1:8001").replace(/\/$/, "");
+  let response;
+  try { response = await fetch(`${baseUrl}/summary`, { signal: AbortSignal.timeout(8000) }); }
+  catch (_) { return res.status(503).json({ error: "The separate ML service is not running. Start it from ml_service/ and set ML_SERVICE_URL if needed." }); }
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) return res.status(503).json({ error: body.detail || body.error || "The ML service could not prepare dashboard data." });
+  res.json(body);
+}));
 
 
 app.get("*", (req, res, next) => {

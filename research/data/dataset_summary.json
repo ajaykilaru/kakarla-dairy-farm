@@ -1,0 +1,9 @@
+{
+  "total_records": 1000,
+  "unique_customers": 137,
+  "first_delivery": "2026-12-03 19:34:32",
+  "last_delivery": "2026-12-10 07:39:29",
+  "cow_records": 495,
+  "buffalo_records": 505,
+  "rows_with_invalid_charge": 0
+}

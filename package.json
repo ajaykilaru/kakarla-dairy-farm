@@ -10,7 +10,8 @@
     "client:dev": "vite --host 0.0.0.0",
     "build": "vite build",
     "start": "node server.js",
-    "create-admin": "node scripts/create-admin.js"
+    "create-admin": "node scripts/create-admin.js",
+    "ml:dev": "python -m uvicorn main:app --app-dir ml_service --host 0.0.0.0 --port 8001"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
