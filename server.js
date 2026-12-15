@@ -253,6 +253,101 @@ async function answerAssistantQuestion(user, message) {
   return { intent: "help", reply: customerOnly ? "You can ask about your outstanding balance, recent milk deliveries, or latest bill." : "You can ask about total outstanding balance, pending customers, or cow and buffalo delivery totals." };
 }
 
+const assistantTools = [{
+  type: "function",
+  name: "get_authorized_dairy_data",
+  description: "Read only the dairy data the signed-in user is allowed to view. Use it before answering questions about the farm, customers, deliveries, bills, payments, rates, suppliers, notifications, or support.",
+  parameters: { type: "object", properties: {
+    topic: { type: "string", enum: ["overview", "customers", "deliveries", "payments", "billing", "rates", "suppliers", "notifications", "support"] },
+    period: { type: "string", enum: ["today", "yesterday", "this_month", "all"] },
+    customer_name: { type: "string", description: "Optional customer name. Only owners may request another customer's data." }
+  }, required: ["topic", "period"], additionalProperties: false }
+}];
+
+function assistantPeriod(period) {
+  if (period === "today") return { sql: "DATE(d.delivered_at)=CURRENT_DATE", label: "today" };
+  if (period === "yesterday") return { sql: "DATE(d.delivered_at)=DATE_SUB(CURRENT_DATE, INTERVAL 1 DAY)", label: "yesterday" };
+  if (period === "all") return { sql: "1=1", label: "all time" };
+  return { sql: "d.delivered_at>=DATE_FORMAT(CURRENT_DATE,'%Y-%m-01') AND d.delivered_at<DATE_ADD(DATE_FORMAT(CURRENT_DATE,'%Y-%m-01'), INTERVAL 1 MONTH)", label: "this month" };
+}
+
+async function getAuthorizedDairyData(user, args = {}) {
+  const topic = assistantTools[0].parameters.properties.topic.enum.includes(args.topic) ? args.topic : "overview";
+  const period = assistantPeriod(args.period);
+  const ownCustomer = user.role === "customer" ? Number(user.customer_id) : null;
+  const requestedName = user.role === "super_admin" ? String(args.customer_name || "").trim() : "";
+  let customerId = ownCustomer;
+  if (requestedName) {
+    const [matches] = await pool.execute("SELECT id,name,customer_code FROM customers WHERE active=TRUE AND name LIKE ? ORDER BY name LIMIT 5", [`%${requestedName}%`]);
+    if (matches.length === 1) customerId = Number(matches[0].id);
+    else if (matches.length > 1) return { access: "owner", message: "More than one active customer matches that name.", matches };
+    else return { access: "owner", message: "No active customer matches that name." };
+  }
+  const deliveryFilter = [period.sql]; const deliveryParams = [];
+  if (customerId) { deliveryFilter.push("d.customer_id=?"); deliveryParams.push(customerId); }
+  if (topic === "overview" || topic === "billing") {
+    const customerWhere = customerId ? "WHERE c.id=? AND c.active=TRUE" : "WHERE c.active=TRUE";
+    const customerParams = customerId ? [customerId] : [];
+    const [[summary]] = await pool.execute(`SELECT COUNT(*) AS active_customers, COALESCE(SUM((SELECT SUM(d.amount) FROM deliveries d WHERE d.customer_id=c.id)),0) AS total_billed, COALESCE(SUM((SELECT SUM(p.amount) FROM payments p WHERE p.customer_id=c.id)),0) AS total_paid, COALESCE(SUM((SELECT SUM(d.amount) FROM deliveries d WHERE d.customer_id=c.id)),0)-COALESCE(SUM((SELECT SUM(p.amount) FROM payments p WHERE p.customer_id=c.id)),0) AS outstanding FROM customers c ${customerWhere}`, customerParams);
+    const [[periodTotals]] = await pool.execute(`SELECT COUNT(*) AS deliveries, COALESCE(SUM(d.quantity_litres),0) AS litres, COALESCE(SUM(d.amount),0) AS amount FROM deliveries d WHERE ${deliveryFilter.join(" AND ")}`, deliveryParams);
+    return { period: period.label, summary, deliveries_in_period: periodTotals };
+  }
+  if (topic === "deliveries") {
+    const [rows] = await pool.execute(`SELECT d.delivered_at,c.name AS customer_name,d.milk_type,d.quantity_litres,d.rate_per_litre,d.amount,d.routine FROM deliveries d JOIN customers c ON c.id=d.customer_id WHERE ${deliveryFilter.join(" AND ")} ORDER BY d.delivered_at DESC LIMIT 50`, deliveryParams);
+    return { period: period.label, count: rows.length, deliveries: rows };
+  }
+  if (topic === "payments") {
+    const clauses = ["1=1"]; const params = [];
+    if (customerId) { clauses.push("p.customer_id=?"); params.push(customerId); }
+    const [rows] = await pool.execute(`SELECT p.paid_at,c.name AS customer_name,p.amount,p.payment_method,p.reference_note FROM payments p JOIN customers c ON c.id=p.customer_id WHERE ${clauses.join(" AND ")} ORDER BY p.paid_at DESC LIMIT 50`, params);
+    return { count: rows.length, payments: rows };
+  }
+  if (topic === "customers") {
+    if (user.role !== "super_admin") return { message: "Customers can view only their own profile and billing data." };
+    const [rows] = await pool.execute("SELECT c.name,c.customer_code,c.phone,c.address,c.milk_type,c.quantity_litres,c.morning_enabled,c.evening_enabled,u.name AS delivery_boy FROM customers c LEFT JOIN users u ON u.id=c.assigned_to WHERE c.active=TRUE ORDER BY c.name LIMIT 100");
+    return { count: rows.length, customers: rows };
+  }
+  if (topic === "rates") { const [rows] = await pool.execute("SELECT milk_type,rate_per_litre,effective_from FROM milk_rates ORDER BY milk_type,effective_from DESC LIMIT 20"); return { rates: rows }; }
+  if (topic === "suppliers") {
+    if (user.role !== "super_admin") return { message: "Supplier records are available only to the owner." };
+    const [rows] = await pool.execute("SELECT name,phone,list_name,created_at FROM suppliers ORDER BY name LIMIT 50"); return { suppliers: rows };
+  }
+  if (topic === "notifications") {
+    const clauses = []; const params = [];
+    if (customerId) { clauses.push("n.customer_id=?"); params.push(customerId); }
+    const [rows] = await pool.execute(`SELECT n.created_at,c.name AS customer_name,n.direction,n.status,n.message FROM notification_logs n LEFT JOIN customers c ON c.id=n.customer_id ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""} ORDER BY n.created_at DESC LIMIT 30`, params);
+    return { notifications: rows };
+  }
+  const ticketClauses = customerId ? ["t.customer_id=?"] : []; const ticketParams = customerId ? [customerId] : [];
+  const [tickets] = await pool.execute(`SELECT t.id,c.name AS customer_name,t.recipient_type,t.status,t.created_at,t.updated_at FROM support_tickets t JOIN customers c ON c.id=t.customer_id ${ticketClauses.length ? `WHERE ${ticketClauses.join(" AND ")}` : ""} ORDER BY t.updated_at DESC LIMIT 30`, ticketParams);
+  return { support_tickets: tickets };
+}
+
+async function openAiAssistantAnswer(user, message) {
+  if (!process.env.OPENAI_API_KEY) return answerAssistantQuestion(user, message);
+  const instructions = `You are the Kakarla Dairy Farm assistant for a ${user.role === "super_admin" ? "farm owner" : "customer"}. Answer in the language used by the person, including Telugu or mixed Telugu-English. You are helpful, concise, and accurate. Use get_authorized_dairy_data for factual dairy questions. Never invent figures, never claim an action was performed, and never reveal data outside the tool output. If a request is outside the available records, explain what can be checked.`;
+  const request = async (body) => {
+    const response = await fetch("https://api.openai.com/v1/responses", { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env.OPENAI_API_KEY}` }, body: JSON.stringify(body), signal: AbortSignal.timeout(30000) });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw Object.assign(new Error(data.error?.message || "OpenAI could not answer right now."), { status: 502 });
+    return data;
+  };
+  let response = await request({ model: process.env.OPENAI_MODEL || "gpt-4.1-mini", instructions, input: message, tools: assistantTools, tool_choice: "auto", max_output_tokens: 600 });
+  for (let pass = 0; pass < 3; pass += 1) {
+    const calls = (response.output || []).filter(item => item.type === "function_call");
+    if (!calls.length) break;
+    const outputs = [];
+    for (const call of calls) {
+      let args = {}; try { args = JSON.parse(call.arguments || "{}"); } catch (_) { args = {}; }
+      const result = await getAuthorizedDairyData(user, args);
+      outputs.push({ type: "function_call_output", call_id: call.call_id, output: JSON.stringify(result) });
+    }
+    response = await request({ model: process.env.OPENAI_MODEL || "gpt-4.1-mini", instructions, previous_response_id: response.id, input: outputs, tools: assistantTools, max_output_tokens: 600 });
+  }
+  const reply = String(response.output_text || "").trim();
+  return { intent: "openai_function_agent", reply: reply || "I could not prepare an answer from the permitted records." };
+}
+
 app.post("/api/auth/login", asyncRoute(async (req, res) => {
   const identifier = String(req.body.phone || req.body.email || "").trim();
   const phone = identifier.replace(/\D/g, "");
@@ -1229,7 +1324,7 @@ app.put("/api/customers/:id/assignment", requireRoles("super_admin"), asyncRoute
 // Read-only assistant. The server owns every allowed query; messages can never
 // execute SQL or bypass the signed-in user's role and record boundaries.
 app.post("/api/assistant/query", authenticate, requireRoles("super_admin", "customer"), asyncRoute(async (req, res) => {
-  res.json(await answerAssistantQuestion(req.user, req.body.message));
+  res.json(await openAiAssistantAnswer(req.user, req.body.message));
 }));
 
 // Forecasting runs separately in FastAPI. This protected proxy keeps the ML
