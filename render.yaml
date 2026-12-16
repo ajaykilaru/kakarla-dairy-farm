@@ -3,7 +3,9 @@ services:
     name: smart-dairy
     runtime: node
     plan: free
-    buildCommand: npm install && npm run build
+    # Vite is needed to build the React client. Render sets NODE_ENV=production,
+    # so explicitly include development dependencies during the build step.
+    buildCommand: npm ci --include=dev && npm run build
     startCommand: npm start
     healthCheckPath: /api/health
     envVars:
