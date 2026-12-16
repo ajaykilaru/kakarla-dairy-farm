@@ -32,7 +32,7 @@ def load_data() -> pd.DataFrame:
         raise ValueError(f"Dataset is missing columns: {', '.join(sorted(missing))}")
     frame["delivered_at"] = pd.to_datetime(frame["delivered_at"], errors="coerce")
     frame["quantity_litres"] = pd.to_numeric(frame["quantity_litres"], errors="coerce")
-    frame = frame[(frame["status"].astype(str).str.lower() == "completed") & frame["delivered_at"].notna() & frame["quantity_litres"].notna()].copy()
+    frame = frame[(frame["status"].astype(str).str.lower().isin(["completed", "saved"])) & frame["delivered_at"].notna() & frame["quantity_litres"].notna()].copy()
     frame["date"] = frame["delivered_at"].dt.date.astype(str)
     return frame
 

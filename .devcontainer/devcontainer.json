@@ -3,7 +3,12 @@
   "dockerComposeFile": "docker-compose.yml",
   "service": "app",
   "workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}",
-  "forwardPorts": [3000, 5173],
+  "forwardPorts": [3000, 5173, 8001],
+  "features": {
+    "ghcr.io/devcontainers/features/python:1": {
+      "version": "3.12"
+    }
+  },
   "portsAttributes": {
     "3000": {
       "label": "Dairy Farm API",
@@ -34,6 +39,6 @@
       "description": "Aiven MySQL CA certificate"
     }
   },
-  "postCreateCommand": "npm install",
-  "postStartCommand": "bash -lc 'if ! pgrep -f \"[n]pm run dev\" >/dev/null; then nohup bash scripts/start-codespaces.sh > /tmp/kakarla-dairy-farm.log 2>&1 </dev/null & fi'"
+  "postCreateCommand": "bash -lc 'npm install && python -m pip install --user -r ml_service/requirements.txt'",
+  "postStartCommand": "bash -lc 'if ! pgrep -f \"[n]pm run dev\" >/dev/null; then nohup bash scripts/start-codespaces.sh > /tmp/kakarla-dairy-farm.log 2>&1 </dev/null & fi; if ! pgrep -f \"[u]vicorn main:app\" >/dev/null; then nohup python -m uvicorn main:app --app-dir ml_service --host 0.0.0.0 --port 8001 > /tmp/kakarla-dairy-farm-ml.log 2>&1 </dev/null & fi'"
 }

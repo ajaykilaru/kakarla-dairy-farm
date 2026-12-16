@@ -2,6 +2,7 @@ require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
 const path = require("path");
+const fs = require("fs");
 const mysql = require("mysql2/promise");
 const QRCode = require("qrcode");
 const { randomUUID, randomInt } = require("crypto");
@@ -1327,15 +1328,37 @@ app.post("/api/assistant/query", authenticate, requireRoles("super_admin", "cust
   res.json(await openAiAssistantAnswer(req.user, req.body.message));
 }));
 
+function localMlAnalyticsFallback() {
+  const file = path.join(__dirname, "research", "data", "kakarla_delivery_records_anonymized.csv");
+  if (!fs.existsSync(file)) throw Object.assign(new Error("ML dataset is not available in this deployment."), { status: 503 });
+  const lines = fs.readFileSync(file, "utf8").trim().split(/\r?\n/);
+  const byDay = new Map(); const customers = new Set(); let records = 0;
+  for (const line of lines.slice(1)) {
+    const values = [...line.matchAll(/(?:^|,)(?:"((?:[^"]|"")*)"|([^,]*))/g)].map(match => (match[1] ?? match[2] ?? "").replaceAll('""', '"'));
+    if (values.length < 8 || !["saved", "completed"].includes(String(values[7]).toLowerCase())) continue;
+    const date = String(values[6]).slice(0, 10); const milkType = String(values[2]).toLowerCase(); const quantity = Number(values[3]);
+    if (!date || !Number.isFinite(quantity) || !["cow", "buffalo"].includes(milkType)) continue;
+    const row = byDay.get(date) || { date, cow_litres: 0, buffalo_litres: 0 };
+    row[`${milkType}_litres`] += quantity; byDay.set(date, row); customers.add(values[1]); records += 1;
+  }
+  const daily_trend = [...byDay.values()].sort((a, b) => a.date.localeCompare(b.date));
+  const recent = daily_trend.slice(-7);
+  const average = field => recent.reduce((sum, row) => sum + Number(row[field] || 0), 0) / Math.max(recent.length, 1);
+  const lastDate = daily_trend.at(-1)?.date;
+  const nextDate = lastDate ? new Date(`${lastDate}T00:00:00Z`) : new Date(); nextDate.setUTCDate(nextDate.getUTCDate() + 1);
+  const cow = average("cow_litres"); const buffalo = average("buffalo_litres");
+  return { mode: "dataset_fallback", dataset: { records, customers: customers.size, days: daily_trend.length, source: path.basename(file) }, daily_trend, model: { status: "dataset_mode", algorithm: "FastAPI model unavailable — rolling 7-day operational baseline", features: "Recorded farm-level daily totals", reason: "Showing reliable dataset analytics until the separate FastAPI model starts." }, metrics: { mae: null, rmse: null, wape: null, label: "Available after the FastAPI model validates enough history" }, forecast: { forecast_date: nextDate.toISOString().slice(0, 10), cow_litres: cow, buffalo_litres: buffalo, farm_total_litres: cow + buffalo } };
+}
+
 // Forecasting runs separately in FastAPI. This protected proxy keeps the ML
 // service address private and restricts its analytics to the owner dashboard.
 app.get("/api/ml/summary", authenticate, requireRoles("super_admin"), asyncRoute(async (req, res) => {
   const baseUrl = String(process.env.ML_SERVICE_URL || "http://127.0.0.1:8001").replace(/\/$/, "");
   let response;
   try { response = await fetch(`${baseUrl}/summary`, { signal: AbortSignal.timeout(8000) }); }
-  catch (_) { return res.status(503).json({ error: "The separate ML service is not running. Start it from ml_service/ and set ML_SERVICE_URL if needed." }); }
+  catch (_) { return res.json(localMlAnalyticsFallback()); }
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) return res.status(503).json({ error: body.detail || body.error || "The ML service could not prepare dashboard data." });
+  if (!response.ok) return res.json(localMlAnalyticsFallback());
   res.json(body);
 }));
 
