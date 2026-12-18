@@ -9,3 +9,5 @@ coverage/
 dist/
 database/exports/
 ml_service/artifacts/
+__pycache__/
+*.py[cod]
