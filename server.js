@@ -5,7 +5,7 @@ const path = require("path");
 const fs = require("fs");
 const mysql = require("mysql2/promise");
 const QRCode = require("qrcode");
-const { randomUUID, randomInt } = require("crypto");
+const { randomUUID, randomInt, createHash } = require("crypto");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 
@@ -1366,6 +1366,20 @@ async function getLiveMlSummary() {
     FROM deliveries d JOIN customers c ON c.id=d.customer_id
     ORDER BY d.delivered_at ASC, d.id ASC
   `);
+  let importedRows = [];
+  try {
+    [importedRows] = await pool.execute(`
+      SELECT t.customer_id,t.milk_type,t.quantity_litres,c.active,
+             DATE_FORMAT(t.delivered_at,'%Y-%m-%d %H:%i:%s') AS delivered_at,
+             'Saved' AS status
+      FROM ml_training_deliveries t JOIN customers c ON c.id=t.customer_id
+      WHERE NOT EXISTS (
+        SELECT 1 FROM deliveries d WHERE d.customer_id=t.customer_id AND d.milk_type=t.milk_type
+          AND d.quantity_litres=t.quantity_litres AND d.delivered_at=t.delivered_at AND d.routine=t.routine
+      )
+      ORDER BY t.delivered_at ASC,t.id ASC
+    `);
+  } catch (error) { if (error.code !== "ER_NO_SUCH_TABLE") throw error; }
   const [customers] = await pool.execute("SELECT id FROM customers WHERE active=TRUE ORDER BY id");
   const [[clock]] = await pool.execute("SELECT DATE_FORMAT(CURRENT_DATE(),'%Y-%m-%d') AS as_of_date");
   const baseUrl = String(process.env.ML_SERVICE_URL || "http://127.0.0.1:8001").replace(/\/$/, "");
@@ -1374,7 +1388,7 @@ async function getLiveMlSummary() {
     response = await fetch(`${baseUrl}/summary`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...(process.env.ML_SERVICE_TOKEN ? { Authorization: `Bearer ${process.env.ML_SERVICE_TOKEN}` } : {}) },
-      body: JSON.stringify({ records: rows, active_customer_ids: customers.map(customer => Number(customer.id)), as_of_date: clock.as_of_date }),
+      body: JSON.stringify({ records: [...rows, ...importedRows], active_customer_ids: customers.map(customer => Number(customer.id)), as_of_date: clock.as_of_date, imported_history_count: importedRows.length }),
       signal: AbortSignal.timeout(30000)
     });
   } catch (_) {
@@ -1435,6 +1449,92 @@ async function getMlForecastHistory() {
 // service address private and restricts its analytics to the owner dashboard.
 app.get("/api/ml/summary", authenticate, requireRoles("super_admin"), asyncRoute(async (req, res) => {
   res.json(await getLiveMlSummary());
+}));
+
+function parseCsvRows(source) {
+  const rows = []; let row = []; let field = ""; let quoted = false;
+  for (let index = 0; index < source.length; index += 1) {
+    const character = source[index];
+    if (quoted) {
+      if (character === '"' && source[index + 1] === '"') { field += '"'; index += 1; }
+      else if (character === '"') quoted = false;
+      else field += character;
+    } else if (character === '"' && field.length === 0) quoted = true;
+    else if (character === ",") { row.push(field); field = ""; }
+    else if (character === "\n" || character === "\r") {
+      if (character === "\r" && source[index + 1] === "\n") index += 1;
+      row.push(field); field = "";
+      if (row.some(value => value.trim())) rows.push(row);
+      row = [];
+    } else field += character;
+  }
+  if (quoted) throw Object.assign(new Error("The CSV has an unclosed quoted field."), { status: 400 });
+  if (field.length || row.length) { row.push(field); if (row.some(value => value.trim())) rows.push(row); }
+  return rows;
+}
+
+function mlDeliveryKey(row) {
+  return createHash("sha256").update([row.customer_id, row.milk_type, Number(row.quantity_litres).toFixed(3), row.delivered_at, row.routine].join("|"), "utf8").digest("hex");
+}
+
+function normalizeCsvDeliveryTime(value) {
+  const match = String(value || "").trim().match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})$/);
+  if (!match) return null;
+  const parsed = new Date(`${match[1]}T${match[2]}Z`);
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 19) !== `${match[1]}T${match[2]}`) return null;
+  return `${match[1]} ${match[2]}`;
+}
+
+app.post("/api/ml/import-history", authenticate, requireRoles("super_admin"), express.text({ type: "text/csv", limit: "2mb" }), asyncRoute(async (req, res) => {
+  if (typeof req.body !== "string" || !req.body.trim()) return res.status(400).json({ error: "Choose a non-empty CSV export." });
+  const parsed = parseCsvRows(req.body.replace(/^\uFEFF/, ""));
+  if (parsed.length < 2 || parsed.length > 20001) return res.status(400).json({ error: "The CSV must contain between 1 and 20,000 delivery rows." });
+  const headers = parsed[0].map(value => value.trim().toLowerCase());
+  const required = ["customer_code", "milk_type", "quantity_litres", "delivered_at", "routine"];
+  const indexes = Object.fromEntries(required.map(name => [name, headers.indexOf(name)]));
+  if (required.some(name => indexes[name] < 0)) return res.status(400).json({ error: "This export needs customer_code, milk_type, quantity_litres, delivered_at, and routine columns." });
+  const [customers] = await pool.execute("SELECT id,customer_code FROM customers");
+  const customerByCode = new Map(customers.map(customer => [String(customer.customer_code).toLowerCase(), Number(customer.id)]));
+  const records = []; let invalidRows = 0; let unmatchedCustomers = 0;
+  for (const values of parsed.slice(1)) {
+    const code = String(values[indexes.customer_code] || "").trim().toLowerCase();
+    const customerId = customerByCode.get(code);
+    const milkType = String(values[indexes.milk_type] || "").trim().toLowerCase().replace(/\s+milk$/, "");
+    const quantity = Number(String(values[indexes.quantity_litres] || "").trim());
+    const deliveredAt = normalizeCsvDeliveryTime(values[indexes.delivered_at]);
+    const rawRoutine = String(values[indexes.routine] || "other").trim().toLowerCase();
+    const routine = ["morning", "evening", "other"].includes(rawRoutine) ? rawRoutine : null;
+    if (!customerId) { unmatchedCustomers += 1; continue; }
+    if (!["cow", "buffalo"].includes(milkType) || !Number.isFinite(quantity) || quantity <= 0 || quantity > 1000 || !deliveredAt || !routine) { invalidRows += 1; continue; }
+    records.push({ customer_id: customerId, milk_type: milkType, quantity_litres: quantity, delivered_at: deliveredAt, routine });
+  }
+  if (!records.length) return res.status(400).json({ error: "No valid rows matched customers in this app. Check that the export's customer_code values match the current customer records.", unmatched_customers: unmatchedCustomers, invalid_rows: invalidRows });
+  const timestamps = records.map(row => row.delivered_at).sort();
+  const [existingRows] = await pool.execute(`SELECT customer_id,milk_type,quantity_litres,
+    DATE_FORMAT(delivered_at,'%Y-%m-%d %H:%i:%s') AS delivered_at,routine
+    FROM deliveries WHERE delivered_at>=? AND delivered_at<DATE_ADD(?,INTERVAL 1 DAY)`, [timestamps[0].slice(0, 10), timestamps.at(-1).slice(0, 10)]);
+  const existingKeys = new Set(existingRows.map(mlDeliveryKey));
+  const uniqueRows = []; let alreadyInDeliveries = 0; const seen = new Set();
+  for (const row of records) {
+    const sourceKey = mlDeliveryKey(row);
+    if (existingKeys.has(sourceKey) || seen.has(sourceKey)) { alreadyInDeliveries += 1; continue; }
+    seen.add(sourceKey); uniqueRows.push({ ...row, source_key: sourceKey });
+  }
+  const connection = await pool.getConnection(); let inserted = 0;
+  try {
+    await connection.beginTransaction();
+    for (let offset = 0; offset < uniqueRows.length; offset += 250) {
+      const batch = uniqueRows.slice(offset, offset + 250);
+      const params = batch.flatMap(row => [row.source_key, row.customer_id, row.milk_type, row.quantity_litres, row.delivered_at, row.routine]);
+      const valuesPlaceholders = batch.map(() => "(?,?,?,?,?,?)").join(",");
+      const [result] = await connection.execute(`INSERT IGNORE INTO ml_training_deliveries
+        (source_key,customer_id,milk_type,quantity_litres,delivered_at,routine) VALUES ${valuesPlaceholders}`, params);
+      inserted += Number(result.affectedRows || 0);
+    }
+    await connection.commit();
+  } catch (error) { await connection.rollback(); throw error; }
+  finally { connection.release(); }
+  res.json({ received: parsed.length - 1, imported: inserted, already_present: alreadyInDeliveries, unmatched_customers: unmatchedCustomers, invalid_rows: invalidRows });
 }));
 
 

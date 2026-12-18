@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { Activity, AlertCircle, BarChart3, BrainCircuit, CalendarDays, Droplets, Milk, RefreshCw, TrendingUp } from 'lucide-react';
+import { useEffect, useState, type ChangeEvent } from 'react';
+import { Activity, AlertCircle, BarChart3, BrainCircuit, CalendarDays, Droplets, Milk, RefreshCw, TrendingUp, Upload } from 'lucide-react';
 
 type Props = { token: string; api: (path: string, token: string, init?: RequestInit) => Promise<any> };
 const number = (value: any, digits = 1) => Number(value || 0).toLocaleString('en-IN', { maximumFractionDigits: digits });
@@ -10,15 +10,31 @@ export function MlForecastingDashboard({ token, api }: Props) {
   const [loading, setLoading] = useState(true);
   const [trendMode, setTrendMode] = useState<'daily' | 'weekly' | 'monthly'>('daily');
   const [selectedCustomer, setSelectedCustomer] = useState('all');
+  const [importing, setImporting] = useState(false);
+  const [importMessage, setImportMessage] = useState('');
   const load = async () => { setLoading(true); setError(''); try { setData(await api('/ml/summary', token)); } catch (err: any) { setError(err.message || 'ML service is unavailable.'); } finally { setLoading(false); } };
   useEffect(() => { load(); }, []);
   const trend = data?.[`${trendMode}_trend`] || [];
   const history = data?.prediction_history || [];
   const customerRows = (data?.forecast?.customers || []).filter((row: any) => selectedCustomer === 'all' || String(row.customer_id) === selectedCustomer);
+  const importHistory = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) { setError('Choose a CSV smaller than 2 MB.'); return; }
+    setImporting(true); setError(''); setImportMessage('');
+    try {
+      const result = await api('/ml/import-history', token, { method: 'POST', headers: { 'Content-Type': 'text/csv' }, body: await file.text() });
+      setImportMessage(`Imported ${result.imported} historical deliveries. ${result.already_present} duplicates skipped; ${result.unmatched_customers} customer codes not matched; ${result.invalid_rows} invalid rows skipped.`);
+      await load();
+    } catch (err: any) { setError(err.message || 'Could not import the delivery history.'); }
+    finally { setImporting(false); }
+  };
   const forecastReady = data?.model?.status === 'ready' && Boolean(data?.forecast?.forecast_date);
   const maximum = Math.max(1, ...trend.map((row: any) => Number(row.cow_litres || 0) + Number(row.buffalo_litres || 0)));
   return <section className="ml-dashboard">
-    <div className="ml-hero"><div><span className="eyebrow"><BrainCircuit size={15} /> SEPARATE ML SERVICE</span><h2>Milk demand forecasting</h2><p>Customer delivery history is analysed by an isolated FastAPI and scikit-learn service. It never changes delivery or billing records.</p></div><button className="btn secondary" onClick={load} disabled={loading}><RefreshCw size={15} /> Refresh data</button></div>
+    <div className="ml-hero"><div><span className="eyebrow"><BrainCircuit size={15} /> SEPARATE ML SERVICE</span><h2>Milk demand forecasting</h2><p>Saved delivery history is analysed by an isolated FastAPI and scikit-learn service. Imported history is stored separately and never changes delivery or billing records.</p></div><div className="ml-actions"><label className={`btn secondary ml-upload ${importing ? 'disabled' : ''}`}><Upload size={15} /> {importing ? 'Importing…' : 'Upload history CSV'}<input type="file" accept=".csv,text/csv" onChange={importHistory} disabled={importing} /></label><button className="btn secondary" onClick={load} disabled={loading}><RefreshCw size={15} /> Refresh data</button></div></div>
+    {importMessage && <div className="ml-import-success">{importMessage}</div>}
     {loading && <div className="panel"><p>Loading ML metrics…</p></div>}
     {error && <div className="ml-error"><AlertCircle size={19} /><div><b>Forecast service needs attention</b><p>{error}</p><small>Start the separate service with <code>python -m uvicorn main:app --app-dir ml_service --port 8001</code>.</small></div></div>}
     {data && <>

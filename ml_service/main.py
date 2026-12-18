@@ -85,13 +85,13 @@ def build_training(frame: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, list[st
             dates.append(str(group.loc[index, "date"].date()))
     return np.array(features), np.array(targets), dates, daily
 
-def summary(records: list[dict[str, Any]] | None = None, as_of_date: str | None = None, active_customer_ids: list[Any] | None = None) -> dict[str, Any]:
+def summary(records: list[dict[str, Any]] | None = None, as_of_date: str | None = None, active_customer_ids: list[Any] | None = None, imported_history_count: int = 0) -> dict[str, Any]:
     frame = load_data() if records is None else normalize_data(pd.DataFrame(records, columns=["customer_id", "milk_type", "quantity_litres", "delivered_at", "status", "active"]))
     history = trend(frame)
     weekly_history = grouped_trend(frame, "weekly")
     monthly_history = grouped_trend(frame, "monthly")
     X, y, dates, daily = build_training(frame)
-    dataset = {"records": int(len(frame)), "customers": int(frame["customer_id"].nunique()), "days": int(frame["date"].nunique()), "source": DATASET.name if records is None else "live_database"}
+    dataset = {"records": int(len(frame)), "customers": int(frame["customer_id"].nunique()), "days": int(frame["date"].nunique()), "source": DATASET.name if records is None else ("live_database_with_imported_history" if imported_history_count else "live_database"), "imported_history_records": int(imported_history_count)}
     model_info: dict[str, Any] = {"algorithm": "Multi-output Random Forest Regressor", "features": "Previous 7 dated delivery days, milk type, and weekday", "status": "needs_data", "reason": "At least 14 dated target days and 20 sequential customer examples are required for chronological validation."}
     metrics: dict[str, Any] = {"mae": None, "rmse": None, "wape": None, "label": "Insufficient valid history"}
     forecast = {"forecast_date": None, "cow_litres": 0, "buffalo_litres": 0, "farm_total_litres": 0}
@@ -176,6 +176,7 @@ def summarize_records(payload: dict[str, Any], authorization: str | None = Heade
         active_ids = payload.get("active_customer_ids")
         if active_ids is not None and not isinstance(active_ids, list):
             raise HTTPException(status_code=400, detail="active_customer_ids must be an array")
-        return summary(records, payload.get("as_of_date"), active_ids)
+        imported_count = payload.get("imported_history_count", 0)
+        return summary(records, payload.get("as_of_date"), active_ids, int(imported_count or 0))
     except (ValueError, TypeError) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
