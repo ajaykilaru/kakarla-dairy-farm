@@ -27,3 +27,24 @@ services:
         value: "true"
       - key: DB_SSL_CA
         sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: ML_SERVICE_URL
+        sync: false
+      - key: ML_SERVICE_TOKEN
+        sync: false
+
+  - type: web
+    name: smart-dairy-ml
+    runtime: python
+    plan: free
+    buildCommand: pip install -r ml_service/requirements.txt
+    startCommand: uvicorn main:app --app-dir ml_service --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: ML_SERVICE_TOKEN
+        sync: false
+      - key: ML_MODEL_PATH
+        value: /tmp/demand_model.joblib
