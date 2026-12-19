@@ -221,9 +221,22 @@ async function sendSms(phone, message) {
 
 function assistantDateScope(message) {
   const input = String(message || "").toLowerCase();
-  if (/today|today's|ivala|ఈరోజు/.test(input)) return { label: "today", sql: "DATE(d.delivered_at)=CURRENT_DATE" };
-  if (/yesterday|ninna|నిన్న/.test(input)) return { label: "yesterday", sql: "DATE(d.delivered_at)=DATE_SUB(CURRENT_DATE, INTERVAL 1 DAY)" };
-  return { label: "this month", sql: "d.delivered_at>=DATE_FORMAT(CURRENT_DATE,'%Y-%m-01') AND d.delivered_at<DATE_ADD(DATE_FORMAT(CURRENT_DATE,'%Y-%m-01'), INTERVAL 1 MONTH)" };
+  if (/today|today's|ivala|ఈరోజు/.test(input)) return { label: "today", sql: "DATE(d.delivered_at)=CURRENT_DATE", params: [] };
+  if (/yesterday|ninna|నిన్న/.test(input)) return { label: "yesterday", sql: "DATE(d.delivered_at)=DATE_SUB(CURRENT_DATE, INTERVAL 1 DAY)", params: [] };
+  const months = { january: 1, february: 2, march: 3, april: 4, may: 5, june: 6, july: 7, august: 8, september: 9, october: 10, november: 11, december: 12 };
+  const monthPattern = Object.keys(months).join("|");
+  const dateMatch = input.match(new RegExp("\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(" + monthPattern + ")\\b|\\b(" + monthPattern + ")\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b"));
+  if (dateMatch) {
+    const day = Number(dateMatch[1] || dateMatch[4]);
+    const month = months[dateMatch[2] || dateMatch[3]];
+    const year = new Date().getFullYear();
+    const date = new Date(Date.UTC(year, month - 1, day));
+    if (date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day) {
+      const isoDate = date.toISOString().slice(0, 10);
+      return { label: date.toLocaleDateString("en-IN", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" }), sql: "DATE(d.delivered_at)=?", params: [isoDate] };
+    }
+  }
+  return { label: "this month", sql: "d.delivered_at>=DATE_FORMAT(CURRENT_DATE,'%Y-%m-01') AND d.delivered_at<DATE_ADD(DATE_FORMAT(CURRENT_DATE,'%Y-%m-01'), INTERVAL 1 MONTH)", params: [] };
 }
 
 async function answerAssistantQuestion(user, message) {
@@ -237,6 +250,14 @@ async function answerAssistantQuestion(user, message) {
   const scope = assistantDateScope(input);
   const milkType = /buffalo|గేదె/.test(input) ? "buffalo" : /cow|ఆవు/.test(input) ? "cow" : null;
   const customerOnly = user.role === "customer";
+  if (/how many|count|ఎంత మంది/.test(input) && !customerOnly && !milkType && !/deliver(?:y|ies)|milk|litre|liter|quantity/.test(input)) {
+    if (/pending|due|outstanding|balance|\u0c2c\u0c3e\u0c15\u0c40/.test(input)) {
+      const [[row]] = await pool.execute("SELECT COUNT(*) AS pending_customers FROM customers c WHERE c.active=TRUE AND (COALESCE((SELECT SUM(d.amount) FROM deliveries d WHERE d.customer_id=c.id),0)-COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.customer_id=c.id),0))>0");
+      return { intent: "pending_customers", reply: `${Number(row.pending_customers || 0)} active customers currently have an outstanding balance.` };
+    }
+    const [[row]] = await pool.execute("SELECT COUNT(*) AS active_customers FROM customers WHERE active=TRUE");
+    return { intent: "customer_count", reply: `There are ${Number(row.active_customers || 0)} active customers.` };
+  }
   if (/outstanding|balance|due|pending|బాకీ|బ్యాలెన్స్/.test(input)) {
     const where = customerOnly ? "WHERE c.id=? AND c.active=TRUE" : "WHERE c.active=TRUE";
     const params = customerOnly ? [user.customer_id] : [];
@@ -244,17 +265,34 @@ async function answerAssistantQuestion(user, message) {
     const amount = Number(row.outstanding || 0);
     return { intent: "outstanding_balance", reply: customerOnly ? `Your current outstanding balance is ₹${amount.toFixed(2)}.` : `The total outstanding balance across active customers is ₹${amount.toFixed(2)}.` };
   }
-  if (/how many|count|ఎంత మంది/.test(input) && !customerOnly) {
-    const [[row]] = await pool.execute("SELECT COUNT(*) AS pending_customers FROM customers c WHERE c.active=TRUE AND (COALESCE((SELECT SUM(d.amount) FROM deliveries d WHERE d.customer_id=c.id),0)-COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.customer_id=c.id),0))>0");
-    return { intent: "pending_customers", reply: `${Number(row.pending_customers || 0)} active customers currently have an outstanding balance.` };
-  }
-  if (/delivery|milk|litre|liter|quantity|పాలు|డెలివరీ/.test(input)) {
-    const clauses = [scope.sql]; const params = [];
+
+  if (/deliver(?:y|ies)|milk|litre|liter|quantity|పాలు|డెలివరీ/.test(input)) {
+    const clauses = [scope.sql]; const params = [...scope.params];
     if (customerOnly) { clauses.push("d.customer_id=?"); params.push(user.customer_id); }
     if (milkType) { clauses.push("d.milk_type=?"); params.push(milkType); }
-    const [[row]] = await pool.execute(`SELECT COALESCE(SUM(d.quantity_litres),0) AS litres, COALESCE(SUM(d.amount),0) AS amount, COUNT(*) AS records FROM deliveries d WHERE ${clauses.join(" AND ")}`, params);
+    let row;
+    try {
+      [[row]] = await pool.execute(`SELECT COALESCE(SUM(d.quantity_litres),0) AS litres, COUNT(*) AS records FROM (
+        SELECT live.customer_id,live.milk_type,live.quantity_litres,live.delivered_at FROM deliveries live
+        UNION ALL
+        SELECT history.customer_id,history.milk_type,history.quantity_litres,history.delivered_at FROM ml_training_deliveries history
+        WHERE NOT EXISTS (
+          SELECT 1 FROM deliveries duplicate
+          WHERE duplicate.customer_id=history.customer_id AND duplicate.milk_type=history.milk_type
+            AND duplicate.quantity_litres=history.quantity_litres AND duplicate.delivered_at=history.delivered_at
+            AND duplicate.routine=history.routine
+        )
+      ) d WHERE ${clauses.join(" AND ")}`, params);
+    } catch (error) {
+      if (error.code !== "ER_NO_SUCH_TABLE") throw error;
+      [[row]] = await pool.execute(`SELECT COALESCE(SUM(d.quantity_litres),0) AS litres, COUNT(*) AS records FROM deliveries d WHERE ${clauses.join(" AND ")}`, params);
+    }
     const label = milkType ? `${milkType} milk` : "milk";
-    return { intent: "delivery_total", reply: `${customerOnly ? "Your" : "Farm"} ${label} delivery total for ${scope.label} is ${Number(row.litres || 0).toFixed(2)} L across ${Number(row.records || 0)} recorded deliveries (₹${Number(row.amount || 0).toFixed(2)}).` };
+    const farmLabel = customerOnly ? "Your" : "Farm";
+    if (/how many deliver(?:y|ies)|number of deliver(?:y|ies)|count.*deliver/.test(input)) {
+      return { intent: "delivery_count", reply: `${farmLabel} recorded ${Number(row.records || 0)} ${Number(row.records || 0) === 1 ? "delivery" : "deliveries"} for ${label} on ${scope.label}, totalling ${Number(row.litres || 0).toFixed(2)} L.` };
+    }
+    return { intent: "delivery_total", reply: `${farmLabel} ${label} total for ${scope.label} is ${Number(row.litres || 0).toFixed(2)} L across ${Number(row.records || 0)} recorded deliveries.` };
   }
   return { intent: "help", reply: customerOnly ? "You can ask about your outstanding balance, recent milk deliveries, or latest bill." : "You can ask about total outstanding balance, pending customers, or cow and buffalo delivery totals." };
 }
@@ -326,6 +364,8 @@ async function getAuthorizedDairyData(user, args = {}) {
   }
   if (topic === "customers") {
     if (user.role !== "super_admin") return { message: "Customers can view only their own profile and billing data." };
+    const [[countRow]] = await pool.execute(`SELECT COUNT(*) AS active_customers FROM customers c WHERE c.active=TRUE
+      ${args.pending_only === true ? "AND (COALESCE((SELECT SUM(d.amount) FROM deliveries d WHERE d.customer_id=c.id),0)-COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.customer_id=c.id),0))>0" : ""}`);
     const [rows] = await pool.execute(`SELECT c.name,c.customer_code,
       COALESCE((SELECT SUM(d.amount) FROM deliveries d WHERE d.customer_id=c.id),0) AS billed,
       COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.customer_id=c.id),0) AS paid,
@@ -333,7 +373,7 @@ async function getAuthorizedDairyData(user, args = {}) {
       FROM customers c WHERE c.active=TRUE
       ${args.pending_only === true ? "AND (COALESCE((SELECT SUM(d.amount) FROM deliveries d WHERE d.customer_id=c.id),0)-COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.customer_id=c.id),0))>0" : ""}
       ORDER BY outstanding DESC,c.name LIMIT 100`);
-    return { count: rows.length, customers: rows.map(row => ({ ...row, billed: Number(row.billed || 0), paid: Number(row.paid || 0), outstanding: Number(row.outstanding || 0) })) };
+    return { count: Number(countRow.active_customers || 0), customers: rows.map(row => ({ ...row, billed: Number(row.billed || 0), paid: Number(row.paid || 0), outstanding: Number(row.outstanding || 0) })) };
   }
   if (topic === "rates") { const [rows] = await pool.execute("SELECT milk_type,rate_per_litre,effective_from FROM milk_rates ORDER BY milk_type,effective_from DESC LIMIT 20"); return { rates: rows }; }
   if (topic === "suppliers") {

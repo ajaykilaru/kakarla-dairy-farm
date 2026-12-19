@@ -12,6 +12,7 @@ export function MlForecastingDashboard({ token, api }: Props) {
   const [selectedCustomer, setSelectedCustomer] = useState('all');
   const [importing, setImporting] = useState(false);
   const [importMessage, setImportMessage] = useState('');
+  const [importError, setImportError] = useState('');
   const load = async () => { setLoading(true); setError(''); try { setData(await api('/ml/summary', token)); } catch (err: any) { setError(err.message || 'ML service is unavailable.'); } finally { setLoading(false); } };
   useEffect(() => { load(); }, []);
   const trend = data?.[`${trendMode}_trend`] || [];
@@ -22,12 +23,12 @@ export function MlForecastingDashboard({ token, api }: Props) {
     event.target.value = '';
     if (!file) return;
     if (file.size > 2 * 1024 * 1024) { setError('Choose a CSV smaller than 2 MB.'); return; }
-    setImporting(true); setError(''); setImportMessage('');
+    setImporting(true); setError(''); setImportError(''); setImportMessage('');
     try {
       const result = await api('/ml/import-history', token, { method: 'POST', headers: { 'Content-Type': 'text/csv' }, body: await file.text() });
       setImportMessage(`Imported ${result.imported} historical deliveries. ${result.already_present} duplicates skipped; ${result.unmatched_customers} customer codes not matched; ${result.invalid_rows} invalid rows skipped.`);
       await load();
-    } catch (err: any) { setError(err.message || 'Could not import the delivery history.'); }
+    } catch (err: any) { setImportError(err.message || 'Could not import the delivery history.'); }
     finally { setImporting(false); }
   };
   const forecastReady = data?.model?.status === 'ready' && Boolean(data?.forecast?.forecast_date);
@@ -35,6 +36,7 @@ export function MlForecastingDashboard({ token, api }: Props) {
   return <section className="ml-dashboard">
     <div className="ml-hero"><div><span className="eyebrow"><BrainCircuit size={15} /> SEPARATE ML SERVICE</span><h2>Milk demand forecasting</h2><p>Saved delivery history is analysed by an isolated FastAPI and scikit-learn service. Imported history is stored separately and never changes delivery or billing records.</p></div><div className="ml-actions"><label className={`btn secondary ml-upload ${importing ? 'disabled' : ''}`}><Upload size={15} /> {importing ? 'Importing…' : 'Upload history CSV'}<input type="file" accept=".csv,text/csv" onChange={importHistory} disabled={importing} /></label><button className="btn secondary" onClick={load} disabled={loading}><RefreshCw size={15} /> Refresh data</button></div></div>
     {importMessage && <div className="ml-import-success">{importMessage}</div>}
+    {importError && <div className="ml-error"><AlertCircle size={19} /><div><b>History CSV could not be imported</b><p>{importError}</p><small>Use the 5,327 delivery history CSV with customer_code, milk_type, quantity_litres, delivered_at, and routine columns.</small></div></div>}
     {loading && <div className="panel"><p>Loading ML metrics…</p></div>}
     {error && <div className="ml-error"><AlertCircle size={19} /><div><b>Forecast service needs attention</b><p>{error}</p><small>Start the separate service with <code>python -m uvicorn main:app --app-dir ml_service --port 8001</code>.</small></div></div>}
     {data && <>
