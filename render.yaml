@@ -44,6 +44,8 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
+      - key: PYTHON_VERSION
+        value: 3.13.5
       - key: ML_SERVICE_TOKEN
         sync: false
       - key: ML_MODEL_PATH
